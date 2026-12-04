@@ -53,7 +53,7 @@ struct RefinementParams {
     bool  useOhtakeQEF = true;       // Dual-Primal centroid-plane QEF vertex snap & relax
     float relaxStrength = 0.20f;     // Tangential smoothing on smooth vertices
     bool  useFlatCollapse = false;   // Optional Stage 3 flat-region edge collapse
-    bool  useFlexiAdamPolish = true; // Optional Stage 3.5: scale-invariant 7-pt barycentric Adam vertex polish
+    bool  useFlexiAdamPolish = false; // Optional Stage 3.5: scale-invariant 7-pt barycentric GN vertex polish (off by default)
     int   polishSteps = 20;          // Number of Adam polish steps (0..80)
     bool  creaseSplitNormals = true; // Sharp normals across creases in render export
     float creaseAngleDeg = 35.0f;    // Angle threshold for sharp normals
