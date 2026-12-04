@@ -627,38 +627,49 @@ int main(int argc, char** argv) {
         ImGui::Checkbox("Orbit", &autoOrbit);
 
         ImGui::Separator();
-        ImGui::Text("Stage 1: Coarse Base Mesh (A/B)");
+        ImGui::Text("Method / Stage 1 Base (Live A/B)");
         int baseIdx = (int)params.baseMode;
         if (ImGui::RadioButton("Surface Nets", &baseIdx, 0)) { params.baseMode = CoarseBaseMode::SurfaceNets; dirty = true; }
         ImGui::SameLine();
-        if (ImGui::RadioButton("Dual Contouring QEF", &baseIdx, 1)) { params.baseMode = CoarseBaseMode::DualContouringQEF; dirty = true; }
-        if (ImGui::SliderInt("Coarse Grid Res", &params.coarseGridRes, 6, 128)) dirty = true;
-        if (ImGui::Checkbox("Manifold Multi-Vertex Cells", &params.useManifoldCells)) dirty = true;
-        if (ImGui::Checkbox("FlexiCubes Optimal Diagonal", &params.useFlexiDiag)) dirty = true;
-
-        ImGui::Separator();
-        ImGui::Text("Stage 2: Adaptive Refinement + Ohtake");
-        if (ImGui::SliderInt("Max Rounds (Step)", &params.maxRounds, 0, 16)) dirty = true;
-        if (ImGui::SliderFloat("Error Threshold", &params.errorThreshold, 0.0002f, 0.025f, "%.5f", ImGuiSliderFlags_Logarithmic)) dirty = true;
-        if (ImGui::SliderInt("Edge Samples (K)", &params.edgeSamples, 1, 11)) dirty = true;
-        if (ImGui::SliderFloat("Min Edge Length", &params.minEdgeLength, 0.0005f, 0.02f, "%.4f")) dirty = true;
-        if (ImGui::SliderInt("Tri Budget", &params.maxTrisBudget, 100, 500000, "%d", ImGuiSliderFlags_Logarithmic)) dirty = true;
-
-        if (ImGui::Checkbox("Centroid Interior Check", &params.useCentroidCheck)) dirty = true;
+        if (ImGui::RadioButton("DC QEF", &baseIdx, 1)) { params.baseMode = CoarseBaseMode::DualContouringQEF; dirty = true; }
         ImGui::SameLine();
-        if (ImGui::Checkbox("Material Seam Refine", &params.useMaterialSeams)) dirty = true;
+        if (ImGui::RadioButton("FlexiCubes", &baseIdx, 2)) { params.baseMode = CoarseBaseMode::FlexiCubes; dirty = true; }
 
-        if (ImGui::Checkbox("Ohtake Edge Flips", &params.useOhtakeFlips)) dirty = true;
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Ohtake Dual-Primal QEF", &params.useOhtakeQEF)) dirty = true;
+        if (ImGui::SliderInt(params.baseMode == CoarseBaseMode::FlexiCubes ? "FlexiCubes Grid Res" : "Coarse Grid Res",
+                             &params.coarseGridRes, 6, 128)) dirty = true;
 
-        if (params.useOhtakeFlips) {
-            if (ImGui::SliderInt("Flips / Round", &params.flipsPerRound, 1, 4)) dirty = true;
+        if (params.baseMode == CoarseBaseMode::FlexiCubes) {
+            if (ImGui::Checkbox("FlexiCubes Optimal Diagonal (gamma)", &params.useFlexiDiag)) dirty = true;
+            if (ImGui::SliderInt("FlexiCubes Adam Steps", &params.flexiOptSteps, 0, 250)) dirty = true;
+            if (ImGui::SliderFloat("FlexiCubes L_dev Weight", &params.flexiLambdaDev, 0.0f, 0.05f, "%.4f")) dirty = true;
+        } else {
+            if (ImGui::Checkbox("Manifold Multi-Vertex Cells", &params.useManifoldCells)) dirty = true;
+            if (ImGui::Checkbox("FlexiCubes Optimal Diagonal", &params.useFlexiDiag)) dirty = true;
+
+            ImGui::Separator();
+            ImGui::Text("Stage 2: Adaptive Refinement + Ohtake");
+            if (ImGui::SliderInt("Max Rounds (Step)", &params.maxRounds, 0, 16)) dirty = true;
+            if (ImGui::SliderFloat("Error Threshold", &params.errorThreshold, 0.0002f, 0.025f, "%.5f", ImGuiSliderFlags_Logarithmic)) dirty = true;
+            if (ImGui::SliderInt("Edge Samples (K)", &params.edgeSamples, 1, 11)) dirty = true;
+            if (ImGui::SliderFloat("Min Edge Length", &params.minEdgeLength, 0.0005f, 0.02f, "%.4f")) dirty = true;
+            if (ImGui::SliderInt("Tri Budget", &params.maxTrisBudget, 100, 500000, "%d", ImGuiSliderFlags_Logarithmic)) dirty = true;
+
+            if (ImGui::Checkbox("Centroid Interior Check", &params.useCentroidCheck)) dirty = true;
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Material Seam Refine", &params.useMaterialSeams)) dirty = true;
+
+            if (ImGui::Checkbox("Ohtake Edge Flips", &params.useOhtakeFlips)) dirty = true;
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Ohtake Dual-Primal QEF", &params.useOhtakeQEF)) dirty = true;
+
+            if (params.useOhtakeFlips) {
+                if (ImGui::SliderInt("Flips / Round", &params.flipsPerRound, 1, 4)) dirty = true;
+            }
+            if (params.useOhtakeQEF) {
+                if (ImGui::SliderFloat("Smooth Relax", &params.relaxStrength, 0.0f, 0.5f)) dirty = true;
+            }
+            if (ImGui::Checkbox("Stage 3: Flat-Region Collapse", &params.useFlatCollapse)) dirty = true;
         }
-        if (params.useOhtakeQEF) {
-            if (ImGui::SliderFloat("Smooth Relax", &params.relaxStrength, 0.0f, 0.5f)) dirty = true;
-        }
-        if (ImGui::Checkbox("Stage 3: Flat-Region Collapse", &params.useFlatCollapse)) dirty = true;
         if (ImGui::Checkbox("Crease-Split Normals", &params.creaseSplitNormals)) dirty = true;
 
         if (ImGui::Button("Rebuild Now")) dirty = true;

@@ -25,6 +25,9 @@ extern "C" void launchStage4Export(
 extern "C" void launchStage5Metrics(
     AdaptiveMeshGPU& mesh, const SDFSceneGPU& scene, bool verifyTopo,
     MeshQualityMetrics& outMetrics, float& outMetricsMs);
+extern "C" void launchFlexiCubesIntoMesh(
+    CoarseGridGPU& g, AdaptiveMeshGPU& mesh, const SDFSceneGPU& scene,
+    const RefinementParams& params, int& outActiveBlocks, KernelTimings& timings);
 
 AdaptiveSDFEngine::AdaptiveSDFEngine() {
     m_boundsMin = make_float3(-1.35f, -1.35f, -1.35f);
@@ -212,23 +215,27 @@ void AdaptiveSDFEngine::Rebuild(float time, const RefinementParams& params, cons
     scene.numBVHNodes = (unsigned int)m_bvhNodes.size();
     scene.time = time;
 
-    // Stage 1: Scout + Coarse Indexed Dual Mesh + Edge Table
     int activeBlocks = 0;
-    launchStage1ScoutAndExtract(
-        m_grid, m_mesh, scene, params,
-        activeBlocks, m_mesh.numVerts, m_mesh.numTris, m_mesh.numEdges,
-        m_timings.scoutMs, m_timings.coarseExtractMs, m_timings.buildEdgesMs
-    );
+    if (params.baseMode == CoarseBaseMode::FlexiCubes) {
+        launchFlexiCubesIntoMesh(m_grid, m_mesh, scene, params, activeBlocks, m_timings);
+    } else {
+        // Stage 1: Scout + Coarse Indexed Dual Mesh + Edge Table
+        launchStage1ScoutAndExtract(
+            m_grid, m_mesh, scene, params,
+            activeBlocks, m_mesh.numVerts, m_mesh.numTris, m_mesh.numEdges,
+            m_timings.scoutMs, m_timings.coarseExtractMs, m_timings.buildEdgesMs
+        );
 
-    // Stage 2 + 3: Parallel Adaptive Refinement + Ohtake Flips + Dual-Primal QEF Snap + Optional Collapse
-    launchStage2And3Refine(m_mesh, scene, params, m_timings);
+        // Stage 2 + 3: Parallel Adaptive Refinement + Ohtake Flips + Dual-Primal QEF Snap + Optional Collapse
+        launchStage2And3Refine(m_mesh, scene, params, m_timings);
+    }
 
     // Stage 4: Export into OpenGL VBOs
     launchStage4Export(m_mesh, scene, outBufs, params, m_renderVertCount, m_timings.exportMs);
 
     // Stage 5: Dense Error & Integrity Metrics
     if (computeMetrics) {
-        bool verifyTopo = !params.useFlatCollapse; // Collapse invalidates old edge table without rebuild
+        bool verifyTopo = (params.baseMode != CoarseBaseMode::FlexiCubes) && !params.useFlatCollapse;
         launchStage5Metrics(m_mesh, scene, verifyTopo, m_metrics, m_timings.metricsMs);
     }
     m_metrics.activeBlocks = activeBlocks;
@@ -295,7 +302,25 @@ std::vector<BenchmarkEntry> AdaptiveSDFEngine::RunABBenchmark(float time, const 
         p.useOhtakeQEF = true;
         runCase("Full Hybrid (DC QEF Base)", p);
     }
-    // 5. Uniform Fine Dual Contouring (no refinement, 4x higher grid res)
+    // 5. FlexiCubes Forward (2x Grid, 0 opt steps)
+    {
+        RefinementParams p = baseParams;
+        p.baseMode = CoarseBaseMode::FlexiCubes;
+        p.coarseGridRes = std::min(128, baseParams.coarseGridRes * 2);
+        p.flexiOptSteps = 0;
+        p.useFlexiDiag = true;
+        runCase("FlexiCubes Forward (2x Grid)", p);
+    }
+    // 6. FlexiCubes Optimized (2x Grid, 200 Adam steps)
+    {
+        RefinementParams p = baseParams;
+        p.baseMode = CoarseBaseMode::FlexiCubes;
+        p.coarseGridRes = std::min(128, baseParams.coarseGridRes * 2);
+        p.flexiOptSteps = 200;
+        p.useFlexiDiag = true;
+        runCase("FlexiCubes Opt 200 (2x Grid)", p);
+    }
+    // 7. Uniform Fine Dual Contouring (no refinement, 4x higher grid res)
     {
         RefinementParams p = baseParams;
         p.baseMode = CoarseBaseMode::DualContouringQEF;

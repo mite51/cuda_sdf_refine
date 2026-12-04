@@ -371,6 +371,148 @@ __global__ void kFCAdamStep(
     d_vPos[v] = clamp3(pos, cmin, cmax);
 }
 
+__global__ void kFCFinalizeVertexAttribs(AdaptiveMeshGPU mesh, SDFSceneGPU scene, float cellSize, int numVerts) {
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= numVerts) return;
+    float3 p = mesh.d_vPos[v];
+    float d; float3 col, lp; int pid;
+    evalSDF(p, scene, d, col, pid, lp);
+    mesh.d_vNormal[v] = evalSDFGradient(p, scene, fmaxf(cellSize * 0.002f, 1e-5f));
+    mesh.d_vPrimID[v] = pid;
+    mesh.d_vFeature[v] = VERT_SMOOTH;
+}
+
+// Persistent scratch so live animated FlexiCubes mode has zero per-frame cudaMalloc overhead
+struct FlexiScratch {
+    int capVerts = 0;
+    int capQuads = 0;
+    float3* d_vAnc = nullptr;
+    float3* d_vCMin = nullptr;
+    int4*   d_quads = nullptr;
+    float*  d_grad = nullptr;
+    float3* d_m = nullptr;
+    float3* d_v = nullptr;
+
+    void ensure(int nv, int nq) {
+        if (nv > capVerts) {
+            if (d_vAnc) cudaFree(d_vAnc);
+            if (d_vCMin) cudaFree(d_vCMin);
+            if (d_grad) cudaFree(d_grad);
+            if (d_m) cudaFree(d_m);
+            if (d_v) cudaFree(d_v);
+            capVerts = (nv * 3) / 2 + 4096;
+            cudaMalloc(&d_vAnc,  capVerts * sizeof(float3));
+            cudaMalloc(&d_vCMin, capVerts * sizeof(float3));
+            cudaMalloc(&d_grad,  capVerts * 3 * sizeof(float));
+            cudaMalloc(&d_m,     capVerts * sizeof(float3));
+            cudaMalloc(&d_v,     capVerts * sizeof(float3));
+        }
+        if (nq > capQuads) {
+            if (d_quads) cudaFree(d_quads);
+            capQuads = (nq * 3) / 2 + 4096;
+            cudaMalloc(&d_quads, capQuads * sizeof(int4));
+        }
+    }
+};
+static FlexiScratch g_flexiScratch;
+
+// Direct interactive FlexiCubes pipeline writing into AdaptiveMeshGPU (feeds Stage 4 RenderExport & Stage 5 Metrics!)
+extern "C" void launchFlexiCubesIntoMesh(
+    CoarseGridGPU& g, AdaptiveMeshGPU& mesh, const SDFSceneGPU& scene,
+    const RefinementParams& params, int& outActiveBlocks, KernelTimings& timings)
+{
+    cudaEvent_t ev0, ev1, ev2;
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
+
+    cudaMemset(g.d_activeBlockCount, 0, sizeof(int));
+    cudaMemset(g.d_blockToActiveId, 0xFF, g.maxBlocks * sizeof(int));
+
+    cudaEventRecord(ev0);
+    kFCScout<<<(g.maxBlocks + 255) / 256, 256>>>(g, scene);
+    cudaEventRecord(ev1);
+    cudaEventSynchronize(ev1);
+    cudaEventElapsedTime(&timings.scoutMs, ev0, ev1);
+
+    int active = 0;
+    cudaMemcpy(&active, g.d_activeBlockCount, sizeof(int), cudaMemcpyDeviceToHost);
+    if (active > g.maxActiveBlocks) active = g.maxActiveBlocks;
+    outActiveBlocks = active;
+
+    if (active <= 0) {
+        mesh.numVerts = mesh.numTris = mesh.numEdges = 0;
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+        return;
+    }
+
+    int totalCells = active * SDF_BLOCK_SIZE_CUBED;
+    cudaEventRecord(ev1);
+    kFCBlockMap<<<(active + 255) / 256, 256>>>(g, active);
+    kFCMarkCells<<<active, SDF_BLOCK_SIZE_CUBED>>>(g, scene, active);
+    cub::DeviceScan::ExclusiveSum(mesh.d_cubTemp, mesh.cubTempBytes, g.d_cellCounts, g.d_cellVertexOffsets, totalCells);
+
+    unsigned int lc = 0, lo = 0;
+    cudaMemcpy(&lc, g.d_cellCounts + totalCells - 1, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&lo, g.d_cellVertexOffsets + totalCells - 1, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+    int numVerts = (int)(lc + lo);
+    if (numVerts > mesh.maxVerts) numVerts = mesh.maxVerts;
+
+    kFCCountQuads<<<active, SDF_BLOCK_SIZE_CUBED>>>(g, active);
+    cub::DeviceScan::ExclusiveSum(mesh.d_cubTemp, mesh.cubTempBytes, g.d_quadCounts, g.d_quadOffsets, totalCells);
+    unsigned int lq = 0, lqo = 0;
+    cudaMemcpy(&lq,  g.d_quadCounts + totalCells - 1, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&lqo, g.d_quadOffsets + totalCells - 1, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+    int numQuads = (int)(lq + lqo);
+    if (numQuads * 2 > mesh.maxTris) numQuads = mesh.maxTris / 2;
+    int numTris = numQuads * 2;
+
+    if (numVerts <= 0 || numTris <= 0) {
+        mesh.numVerts = mesh.numTris = mesh.numEdges = 0;
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+        return;
+    }
+
+    g_flexiScratch.ensure(numVerts, numQuads);
+    kFCInitDualVerts<<<active, SDF_BLOCK_SIZE_CUBED>>>(
+        g, scene, active, mesh.d_vPos, g_flexiScratch.d_vAnc, g_flexiScratch.d_vCMin, numVerts);
+    kFCEmitQuads<<<active, SDF_BLOCK_SIZE_CUBED>>>(g, active, g_flexiScratch.d_quads, numQuads);
+    kFCTriangulateQuads<<<(numQuads + 255) / 256, 256>>>(
+        g_flexiScratch.d_quads, mesh.d_vPos, scene, numQuads, mesh.d_tVerts, mesh.d_tAlive, params.useFlexiDiag);
+    cudaEventRecord(ev2);
+    cudaEventSynchronize(ev2);
+    cudaEventElapsedTime(&timings.coarseExtractMs, ev1, ev2);
+
+    if (params.flexiOptSteps > 0) {
+        cudaEventRecord(ev1);
+        cudaMemset(g_flexiScratch.d_m, 0, numVerts * sizeof(float3));
+        cudaMemset(g_flexiScratch.d_v, 0, numVerts * sizeof(float3));
+        float lr = 0.04f * g.cellSize;
+        for (int step = 1; step <= params.flexiOptSteps; ++step) {
+            kFCZeroGrads<<<(numVerts * 3 + 255) / 256, 256>>>(g_flexiScratch.d_grad, numVerts);
+            kFCAccumSurfaceGrad<<<(numTris + 255) / 256, 256>>>(
+                mesh.d_tVerts, mesh.d_vPos, scene, numTris, g.cellSize, g_flexiScratch.d_grad);
+            kFCAdamStep<<<(numVerts + 255) / 256, 256>>>(
+                mesh.d_vPos, g_flexiScratch.d_vAnc, g_flexiScratch.d_vCMin,
+                g_flexiScratch.d_grad, g_flexiScratch.d_m, g_flexiScratch.d_v,
+                numVerts, g.cellSize, lr, params.flexiLambdaDev, step);
+            if (params.useFlexiDiag && (step % 25 == 0 || step == params.flexiOptSteps)) {
+                kFCTriangulateQuads<<<(numQuads + 255) / 256, 256>>>(
+                    g_flexiScratch.d_quads, mesh.d_vPos, scene, numQuads, mesh.d_tVerts, mesh.d_tAlive, true);
+            }
+        }
+        cudaEventRecord(ev2);
+        cudaEventSynchronize(ev2);
+        cudaEventElapsedTime(&timings.ohtakeSnapMs, ev1, ev2);
+        timings.roundsExecuted = params.flexiOptSteps;
+    }
+
+    kFCFinalizeVertexAttribs<<<(numVerts + 255) / 256, 256>>>(mesh, scene, g.cellSize, numVerts);
+    mesh.numVerts = numVerts;
+    mesh.numTris  = numTris;
+    mesh.numEdges = 0;
+
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+}
+
 struct FlexiResult {
     int   gridRes;
     int   optSteps;

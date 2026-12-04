@@ -2,6 +2,14 @@
 
 All notable changes to **SDFRefine** are documented in this file.
 
+## [0.2.2] - 2026-12-03
+
+### Added
+- **Interactive Live FlexiCubes A/B Mode** (`src/mesh/FlexiCubesBench.cu`, `src/mesh/AdaptiveSDFEngine.cpp`, `src/main.cpp`):
+  - Added **FlexiCubes** as a 3rd live radio option alongside **Surface Nets** and **DC QEF**, feeding directly into the shared Stage 4 CUDA–GL VBO exporter (so SDF Color, Texture Array, Ground-Truth Error Heatmap, Wireframe Overlay, and OBJ Export all work seamlessly on FlexiCubes!).
+  - Added live sliders for `FlexiCubes Grid Res`, `FlexiCubes Adam Steps (0..250)`, `FlexiCubes L_dev Weight`, and `Optimal Diagonal (gamma)` toggle, with persistent GPU scratch buffers for zero per-frame allocations during animation.
+  - Added `FlexiCubes Forward (2x Grid)` and `FlexiCubes Opt 200 (2x Grid)` rows directly into the 1-click ImGui **Run A/B Benchmark** table.
+
 ## [0.2.1] - 2026-12-03
 
 ### Added

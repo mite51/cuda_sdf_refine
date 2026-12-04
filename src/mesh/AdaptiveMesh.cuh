@@ -23,20 +23,25 @@ enum VertFeature : uint8_t {
     VERT_MAT_SEAM = 3
 };
 
-// Stage 1 base mesh extraction mode (A/B testable)
+// Stage 1 / Pipeline mode (live A/B testable)
 enum class CoarseBaseMode : int {
     SurfaceNets = 0,
-    DualContouringQEF = 1
+    DualContouringQEF = 1,
+    FlexiCubes = 2
 };
 
 struct RefinementParams {
     CoarseBaseMode baseMode = CoarseBaseMode::SurfaceNets;
-    int   coarseGridRes = 24;        // Coarse voxel grid resolution (e.g. 16..64)
+    int   coarseGridRes = 24;        // Coarse voxel grid resolution (or FlexiCubes grid res)
     float errorThreshold = 0.0025f;  // Target max |f(p)| error along edges & centroids
     int   maxRounds = 8;             // Max refinement rounds (0 = base mesh only)
     int   edgeSamples = 5;           // K samples along each edge
     int   maxTrisBudget = 400000;    // Safety cap on triangles
     float minEdgeLength = 0.003f;    // Stop splitting below this length
+
+    // FlexiCubes A/B mode parameters
+    int   flexiOptSteps = 100;       // 0 = raw FlexiCubes Forward (DMC), >0 = Adam optimized
+    float flexiLambdaDev = 0.005f;   // L_dev regularization weight
 
     // Feature & algorithm toggles for live A/B comparison
     bool  useManifoldCells = true;   // Multi-vertex manifold cells w/ Asymptotic Decider (fixes close-shape pinches!)
