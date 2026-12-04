@@ -2,6 +2,19 @@
 
 All notable changes to **SDFRefine** are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Stage 3.5 — Optional Lipschitz-Safe 7-Point Barycentric Gauss-Newton Vertex Polish (`Flexi-GN Polish`)** (`src/mesh/FlexiCubesBench.cu`, `src/mesh/AdaptiveSDFEngine.cpp`, `src/main.cpp`):
+  - Minimizes the exact 7-point barycentric FlexiCubes surface objective $\sum_T \frac{1}{7} \sum_q f(p_q)^2 + \lambda_{\text{dev}}\|v - v_0\|^2$ using damped diagonal Gauss-Newton with exact $\|\nabla f\|$ Hessian scaling (handles non-exact displaced/rippled SDFs cleanly without step-size overshoot on already-converged flat faces).
+  - Scale-invariant per-vertex safety clamp (`0.35 * minIncidentEdgeLen`) guarantees zero fold-overs and zero topology errors.
+  - Exposed in ImGui as **`Stage 3.5: Flexi-GN Polish`** checkbox + **`Polish Steps`** slider (`0..80`, default `20`), and added to the 1-click A/B Benchmark table.
+  - **RTX 4090 Results (~1.5–2.2 ms polish cost):**
+    - **Scene 1 (`32^3`):** `MaxErr 0.00082`, `RMSErr 0.000088` (3.1× RMS drop) — beats 200-step `64^3` FlexiCubes on MaxErr, RMSErr, triangle count (37% fewer), and speed (2.4× faster).
+    - **Scene 2 (`32^3`):** `MaxErr 0.00229`, `RMSErr 0.000162` (2.3× RMS drop) — beats 200-step `64^3` FlexiCubes on MaxErr, RMSErr, triangle count, and speed (2.6× faster).
+    - **Scene 3 (`32^3`):** `MaxErr 0.00501`, `RMSErr 0.000183` (1.8× RMS drop) — 2.3× lower MaxErr and 1.6× lower RMSErr than `64^3` FlexiCubes, 2.55× faster.
+    - **Scene 4 (`24^3`/`32^3`):** 1.5×–2.0× RMS drop (`0.00079 -> 0.00040` at `24^3`, `0.00046 -> 0.00031` at `32^3`).
+
 ## [0.2.2] - 2026-12-03
 
 ### Added

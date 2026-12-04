@@ -294,12 +294,13 @@ static int runFlexiComparison() {
             printRow("FlexiCubes Optimized (200 Adam)", r.gridRes, r.numTris, r.maxErr, r.rmsErr, r.minAngle, r.slivers, r.timeMs);
         }
 
-        // 3. SDFRefine v0.2.0 (24^3 eps=0.0020, 24^3 eps=0.0008, 32^3 eps=0.0010)
-        struct Case { const char* name; int res; float eps; int rounds; };
-        Case cases[3] = {
-            {"SDFRefine (24^3, eps=0.0020)", 24, 0.0020f, 8},
-            {"SDFRefine (24^3, eps=0.0008)", 24, 0.0008f, 12},
-            {"SDFRefine (32^3, eps=0.0010)", 32, 0.0010f, 10}
+        // 3. SDFRefine v0.2 vs v0.3 (+20 Flexi-GN Polish)
+        struct Case { const char* name; int res; float eps; int rounds; int polish; };
+        Case cases[4] = {
+            {"SDFRefine (24^3, no polish)",      24, 0.0020f, 8,  0},
+            {"SDFRefine (24^3, +20 GN Polish)",  24, 0.0020f, 8, 20},
+            {"SDFRefine (32^3, no polish)",      32, 0.0010f, 10, 0},
+            {"SDFRefine (32^3, +20 GN Polish)",  32, 0.0010f, 10, 20}
         };
         for (const auto& c : cases) {
             RefinementParams p{};
@@ -307,6 +308,8 @@ static int runFlexiComparison() {
             p.errorThreshold = c.eps;
             p.maxRounds = c.rounds;
             p.baseMode = CoarseBaseMode::SurfaceNets;
+            p.useFlexiAdamPolish = (c.polish > 0);
+            p.polishSteps = c.polish;
             engine.Rebuild(0.0f, p, dummyBufs, true);
             const auto& m = engine.GetMetrics();
             const auto& t = engine.GetTimings();
@@ -669,6 +672,10 @@ int main(int argc, char** argv) {
                 if (ImGui::SliderFloat("Smooth Relax", &params.relaxStrength, 0.0f, 0.5f)) dirty = true;
             }
             if (ImGui::Checkbox("Stage 3: Flat-Region Collapse", &params.useFlatCollapse)) dirty = true;
+            if (ImGui::Checkbox("Stage 3.5: Flexi-GN Polish", &params.useFlexiAdamPolish)) dirty = true;
+            if (params.useFlexiAdamPolish) {
+                if (ImGui::SliderInt("Polish Steps", &params.polishSteps, 0, 80)) dirty = true;
+            }
         }
         if (ImGui::Checkbox("Crease-Split Normals", &params.creaseSplitNormals)) dirty = true;
 
@@ -696,7 +703,7 @@ int main(int argc, char** argv) {
         ImGui::Text("CUDA Timings (Total: %.2f ms | %d rounds):", t.totalMs, t.roundsExecuted);
         ImGui::Text("  Scout: %.2f | Coarse: %.2f | Edges: %.2f ms", t.scoutMs, t.coarseExtractMs, t.buildEdgesMs);
         ImGui::Text("  Eval:  %.2f | Split:  %.2f | Flip:  %.2f ms", t.evalEdgesMs, t.splitMs, t.flipMs);
-        ImGui::Text("  QEF:   %.2f | Collap: %.2f | Export:%.2f ms", t.ohtakeSnapMs, t.collapseMs, t.exportMs);
+        ImGui::Text("  QEF:   %.2f | Polish: %.2f | Export:%.2f ms", t.ohtakeSnapMs, t.polishMs, t.exportMs);
         ImGui::Text("  Ops: %d splits, %d flips, %d collapses", t.totalSplits, t.totalFlips, t.totalCollapses);
 
         if (!benchResults.empty()) {

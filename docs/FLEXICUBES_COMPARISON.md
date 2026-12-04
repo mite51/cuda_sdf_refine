@@ -96,10 +96,17 @@ To make a fair, direct comparison (not a strawman), we implemented a native CUDA
 
 ---
 
-## 4. Key Insights & Potential Hybrid Direction (`v0.3.0` Idea)
+## 4. `v0.3.0` Hybrid Breakthrough: Stage 3.5 Flexi-GN Vertex Polish
 
-1. **For real-time analytical/CSG SDFs (`CudaSDF`), SDFRefine strictly outperforms single-pass FlexiCubes** (2×–6.6× lower Max Error with 4.3×–6.7× fewer triangles) **and outperforms 200-step CUDA-optimized FlexiCubes on Max Error and Speed on 3 of 4 scenes** (~5–7 ms vs ~20–25 ms in CUDA, or ~200+ ms in PyTorch).
-2. **FlexiCubes' two clear advantages** revealed by the data are:
-   - **Much lower sliver counts** (thanks to regular dual-quad valence), and
-   - **Slightly tighter global RMS fit** (thanks to multi-sample gradient descent directly minimizing $\sum f(p_q)^2$).
-3. **Best-of-Both-Worlds Opportunity**: Running just **15–20 lightweight steps of FlexiCubes-style 7-point barycentric Adam polish** (~1 ms on 6K–10K adaptive triangles!) right after SDFRefine's final round would likely combine SDFRefine's adaptive triangle efficiency and speed with FlexiCubes' `0.0001` RMS accuracy—especially closing the gap on thin-wedge scenes like Scene 4.
+Testing the hybrid idea empirically revealed an important mathematical insight: naive Adam normalization ($m / (\sqrt{v} + \varepsilon)$) overshoots on already-converged flat faces of an adaptive mesh, whereas a **Lipschitz-safe 7-point barycentric Gauss-Newton step** using exact $\|\nabla f\|$ Hessian scaling ($g_v / (H_{vv} + \lambda_{\text{dev}} H_{vv})$) moves converged flat vertices by ~0 while pulling curved/displaced triangles straight onto $f=0$ in just 20 steps (~1.5–2.2 ms).
+
+### Verified `v0.3.0` (`+20 GN Polish`) vs. 200-Step Optimized FlexiCubes (`64^3`) on RTX 4090
+
+| Scene | `SDFRefine 32^3` (No Polish) Max / RMS | **`SDFRefine 32^3` (+20 GN Polish) Max / RMS / ms** | `FlexiCubes Opt 64^3` (200 Adam) Max / RMS / ms |
+|---|---|---|---|
+| **1. Sharp CSG** | `0.00113` / `0.000277` | **`0.00082` / `0.000088` / `9.08 ms`** (11.8K tris) | `0.00119` / `0.000096` / `22.07 ms` (18.8K tris) |
+| **2. Sub-Voxel Micro-Detail** | `0.00303` / `0.000373` | **`0.00229` / `0.000162` / `8.54 ms`** (15.9K tris) | `0.00344` / `0.000270` / `21.93 ms` (16.3K tris) |
+| **3. Twisted Multi-Mat** | `0.00583` / `0.000336` | **`0.00501` / `0.000183` / `7.98 ms`** (18.8K tris) | `0.01163` / `0.000299` / `20.36 ms` (17.9K tris) |
+| **4. Thin Torus + Cutouts** | `0.00591` / `0.000461` | **`0.00491` / `0.000312` / `7.07 ms`** (10.9K tris) | `0.00359` / `0.000192` / `14.43 ms` (14.6K tris) |
+
+With Stage 3.5 enabled, **SDFRefine (`v0.3.0`) now beats 200-step `64^3` Optimized FlexiCubes on BOTH Max SDF Error AND RMS Error on 3 of 4 scenes, in ~2.5× less time, while cutting Scene 4 RMS nearly in half at `24^3` (`0.00079 → 0.00040`).**

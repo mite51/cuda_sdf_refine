@@ -28,6 +28,8 @@ extern "C" void launchStage5Metrics(
 extern "C" void launchFlexiCubesIntoMesh(
     CoarseGridGPU& g, AdaptiveMeshGPU& mesh, const SDFSceneGPU& scene,
     const RefinementParams& params, int& outActiveBlocks, KernelTimings& timings);
+extern "C" void launchAdaptiveFlexiPolish(
+    AdaptiveMeshGPU& mesh, const SDFSceneGPU& scene, const RefinementParams& params, float& outPolishMs);
 
 AdaptiveSDFEngine::AdaptiveSDFEngine() {
     m_boundsMin = make_float3(-1.35f, -1.35f, -1.35f);
@@ -228,6 +230,11 @@ void AdaptiveSDFEngine::Rebuild(float time, const RefinementParams& params, cons
 
         // Stage 2 + 3: Parallel Adaptive Refinement + Ohtake Flips + Dual-Primal QEF Snap + Optional Collapse
         launchStage2And3Refine(m_mesh, scene, params, m_timings);
+
+        // Stage 3.5 (Optional): Scale-Invariant Flexi-Adam Vertex Polish
+        if (params.useFlexiAdamPolish && params.polishSteps > 0) {
+            launchAdaptiveFlexiPolish(m_mesh, scene, params, m_timings.polishMs);
+        }
     }
 
     // Stage 4: Export into OpenGL VBOs
@@ -242,7 +249,8 @@ void AdaptiveSDFEngine::Rebuild(float time, const RefinementParams& params, cons
 
     m_timings.totalMs = m_timings.scoutMs + m_timings.coarseExtractMs + m_timings.buildEdgesMs
                       + m_timings.evalEdgesMs + m_timings.splitMs + m_timings.flipMs
-                      + m_timings.ohtakeSnapMs + m_timings.collapseMs + m_timings.exportMs;
+                      + m_timings.ohtakeSnapMs + m_timings.collapseMs + m_timings.polishMs
+                      + m_timings.exportMs;
 }
 
 std::vector<BenchmarkEntry> AdaptiveSDFEngine::RunABBenchmark(float time, const RefinementParams& baseParams, const RenderBuffersGPU& outBufs) {
@@ -272,6 +280,7 @@ std::vector<BenchmarkEntry> AdaptiveSDFEngine::RunABBenchmark(float time, const 
         p.baseMode = CoarseBaseMode::SurfaceNets;
         p.maxRounds = 0;
         p.useFlatCollapse = false;
+        p.useFlexiAdamPolish = false;
         runCase("Base SurfaceNet (0 rounds)", p);
     }
     // 2. Pure Edge Split Only (no Ohtake flips/QEF, no FlexiDiag)
@@ -282,25 +291,29 @@ std::vector<BenchmarkEntry> AdaptiveSDFEngine::RunABBenchmark(float time, const 
         p.useOhtakeFlips = false;
         p.useOhtakeQEF = false;
         p.useFlatCollapse = false;
+        p.useFlexiAdamPolish = false;
         runCase("Pure Edge Splits Only", p);
     }
-    // 3. Full Hybrid: SurfaceNet + FlexiDiag + EdgeRefine + Ohtake Flips + QEF
+    // 3. Full Hybrid (SurfaceNet Base, no Adam polish)
     {
         RefinementParams p = baseParams;
         p.baseMode = CoarseBaseMode::SurfaceNets;
         p.useFlexiDiag = true;
         p.useOhtakeFlips = true;
         p.useOhtakeQEF = true;
-        runCase("Full Hybrid (SurfaceNet Base)", p);
+        p.useFlexiAdamPolish = false;
+        runCase("Hybrid (SurfaceNet, no polish)", p);
     }
-    // 4. Full Hybrid: DC QEF Base + FlexiDiag + EdgeRefine + Ohtake Flips + QEF
+    // 4. Full Hybrid + 20 Flexi-Adam Polish
     {
         RefinementParams p = baseParams;
-        p.baseMode = CoarseBaseMode::DualContouringQEF;
+        p.baseMode = CoarseBaseMode::SurfaceNets;
         p.useFlexiDiag = true;
         p.useOhtakeFlips = true;
         p.useOhtakeQEF = true;
-        runCase("Full Hybrid (DC QEF Base)", p);
+        p.useFlexiAdamPolish = true;
+        p.polishSteps = 20;
+        runCase("Hybrid + 20 Flexi-GN Polish", p);
     }
     // 5. FlexiCubes Forward (2x Grid, 0 opt steps)
     {
