@@ -190,12 +190,150 @@ static int runHeadlessBenchmark(TestScene sceneId, int coarseRes, float errThres
     return 0;
 }
 
+struct FlexiResult {
+    int   gridRes;
+    int   optSteps;
+    int   numTris;
+    float maxErr;
+    float rmsErr;
+    float minAngle;
+    int   slivers;
+    float timeMs;
+};
+
+extern "C" void runFlexiCubesCase(
+    const SDFSceneGPU& scene, float3 boundsMin, float3 boundsMax,
+    int gridRes, int optSteps, float lambdaDev, FlexiResult& outRes);
+
+static int runFlexiComparison() {
+    std::cout << "=== SDFRefine vs FlexiCubes (RTX 4090 Ground-Truth Comparison) ===\n";
+
+    AdaptiveSDFEngine engine;
+    const int kMaxTris = 600000;
+    const int kMaxVerts = 350000;
+    engine.AllocateMeshBuffers(kMaxVerts, kMaxTris);
+
+    RenderBuffersGPU dummyBufs{};
+    dummyBufs.maxRenderVerts = kMaxTris * 3;
+    cudaMalloc(&dummyBufs.d_vertices, dummyBufs.maxRenderVerts * sizeof(float4));
+    cudaMalloc(&dummyBufs.d_normals,  dummyBufs.maxRenderVerts * sizeof(float4));
+    cudaMalloc(&dummyBufs.d_colors,   dummyBufs.maxRenderVerts * sizeof(float4));
+    cudaMalloc(&dummyBufs.d_uvs,      dummyBufs.maxRenderVerts * sizeof(float2));
+    cudaMalloc(&dummyBufs.d_primIDs,  dummyBufs.maxRenderVerts * sizeof(float));
+
+    for (int sc = 0; sc < (int)TestScene::COUNT; ++sc) {
+        TestScene sceneId = (TestScene)sc;
+        std::cout << "\nScene: " << getSceneName(sceneId) << "\n";
+        std::cout << std::left << std::setw(36) << "Method"
+                  << std::right << std::setw(6) << "Grid"
+                  << std::setw(9) << "Tris"
+                  << std::setw(11) << "MaxErr"
+                  << std::setw(11) << "RMSErr"
+                  << std::setw(9) << "MinAng"
+                  << std::setw(9) << "Slivers"
+                  << std::setw(11) << "Time(ms)" << "\n";
+        std::cout << std::string(102, '-') << "\n";
+
+        std::vector<SDFPrimitive> prims;
+        float3 bmin, bmax;
+        buildTestScene(sceneId, prims, bmin, bmax, 0.0f);
+        engine.SetScene(prims, bmin, bmax);
+
+        // Upload scene copy for FlexiCubes kernels
+        std::vector<SDFPrimitive> sortedPrims = prims;
+        std::vector<BVHNode> bvh;
+        unsigned int numBVHPrims = 0;
+        sortAndBuildBVH(sortedPrims, bvh, numBVHPrims);
+
+        SDFPrimitive* d_prims = nullptr;
+        BVHNode* d_bvh = nullptr;
+        cudaMalloc(&d_prims, sortedPrims.size() * sizeof(SDFPrimitive));
+        cudaMemcpy(d_prims, sortedPrims.data(), sortedPrims.size() * sizeof(SDFPrimitive), cudaMemcpyHostToDevice);
+        if (!bvh.empty()) {
+            cudaMalloc(&d_bvh, bvh.size() * sizeof(BVHNode));
+            cudaMemcpy(d_bvh, bvh.data(), bvh.size() * sizeof(BVHNode), cudaMemcpyHostToDevice);
+        }
+        SDFSceneGPU gpuScene{};
+        gpuScene.d_primitives = d_prims;
+        gpuScene.numPrimitives = (unsigned int)sortedPrims.size();
+        gpuScene.numBVHPrimitives = numBVHPrims;
+        gpuScene.d_bvhNodes = d_bvh;
+        gpuScene.numBVHNodes = (unsigned int)bvh.size();
+        gpuScene.time = 0.0f;
+
+        auto printRow = [](const std::string& name, int grid, int tris, float maxE, float rmsE, float minA, int sliv, float ms) {
+            std::cout << std::left << std::setw(36) << name
+                      << std::right << std::setw(6) << grid
+                      << std::setw(9) << tris
+                      << std::setw(11) << std::fixed << std::setprecision(6) << maxE
+                      << std::setw(11) << rmsE
+                      << std::setw(9) << std::setprecision(2) << minA
+                      << std::setw(9) << sliv
+                      << std::setw(11) << ms << "\n";
+        };
+
+        // Warmup once on first scene
+        if (sc == 0) {
+            RefinementParams wp{};
+            engine.Rebuild(0.0f, wp, dummyBufs, false);
+            FlexiResult wr{};
+            runFlexiCubesCase(gpuScene, bmin, bmax, 32, 0, 0.01f, wr);
+        }
+
+        // 1. FlexiCubes Unoptimized (Default weights, single forward pass)
+        for (int res : {32, 64, 96}) {
+            FlexiResult r{};
+            runFlexiCubesCase(gpuScene, bmin, bmax, res, 0, 0.01f, r);
+            printRow("FlexiCubes Forward (0 opt steps)", r.gridRes, r.numTris, r.maxErr, r.rmsErr, r.minAngle, r.slivers, r.timeMs);
+        }
+
+        // 2. FlexiCubes Optimized (200 Adam steps + L_dev + optimal gamma diagonal)
+        for (int res : {32, 48, 64}) {
+            FlexiResult r{};
+            runFlexiCubesCase(gpuScene, bmin, bmax, res, 200, 0.005f, r);
+            printRow("FlexiCubes Optimized (200 Adam)", r.gridRes, r.numTris, r.maxErr, r.rmsErr, r.minAngle, r.slivers, r.timeMs);
+        }
+
+        // 3. SDFRefine v0.2.0 (24^3 eps=0.0020, 24^3 eps=0.0008, 32^3 eps=0.0010)
+        struct Case { const char* name; int res; float eps; int rounds; };
+        Case cases[3] = {
+            {"SDFRefine (24^3, eps=0.0020)", 24, 0.0020f, 8},
+            {"SDFRefine (24^3, eps=0.0008)", 24, 0.0008f, 12},
+            {"SDFRefine (32^3, eps=0.0010)", 32, 0.0010f, 10}
+        };
+        for (const auto& c : cases) {
+            RefinementParams p{};
+            p.coarseGridRes = c.res;
+            p.errorThreshold = c.eps;
+            p.maxRounds = c.rounds;
+            p.baseMode = CoarseBaseMode::SurfaceNets;
+            engine.Rebuild(0.0f, p, dummyBufs, true);
+            const auto& m = engine.GetMetrics();
+            const auto& t = engine.GetTimings();
+            printRow(c.name, c.res, m.numTris, m.maxSdfError, m.rmsSdfError, m.minAngleDeg, m.sliverCount, t.totalMs);
+        }
+
+        cudaFree(d_prims);
+        if (d_bvh) cudaFree(d_bvh);
+    }
+
+    cudaFree(dummyBufs.d_vertices);
+    cudaFree(dummyBufs.d_normals);
+    cudaFree(dummyBufs.d_colors);
+    cudaFree(dummyBufs.d_uvs);
+    cudaFree(dummyBufs.d_primIDs);
+    return 0;
+}
+
 int main(int argc, char** argv) {
-    // Support --benchmark CLI mode for instant automated verification on RTX 4090!
+    // Support --benchmark and --compare-flexicubes CLI modes
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--benchmark") {
             int sc = (i + 1 < argc) ? std::stoi(argv[i + 1]) : 0;
             return runHeadlessBenchmark((TestScene)sc, 24, 0.0020f, 8);
+        }
+        if (std::string(argv[i]) == "--compare-flexicubes") {
+            return runFlexiComparison();
         }
     }
 

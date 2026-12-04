@@ -2,6 +2,13 @@
 
 All notable changes to **SDFRefine** are documented in this file.
 
+## [0.2.1] - 2026-12-03
+
+### Added
+- **Native CUDA FlexiCubes Comparison Benchmark** (`src/mesh/FlexiCubesBench.cu`, `--compare-flexicubes` CLI flag):
+  - Evaluates FlexiCubes Forward (0 opt steps, $32^3/64^3/96^3$), FlexiCubes Optimized (200 native CUDA Adam steps minimizing 7-point barycentric SDF loss + $L_{\text{dev}}$ + periodic optimal $\gamma$ diagonal re-selection, $32^3/48^3/64^3$), and SDFRefine (`v0.2.0`) apples-to-apples across all 4 scenes.
+- **Technical & Empirical Comparison Report** (`docs/FLEXICUBES_COMPARISON.md`).
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

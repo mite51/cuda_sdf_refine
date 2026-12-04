@@ -60,6 +60,7 @@ set(APP_SOURCES
     src/mesh/CoarseDualMesh.cu
     src/mesh/AdaptiveRefine.cu
     src/mesh/RenderExport.cu
+    src/mesh/FlexiCubesBench.cu
 )
 
 add_executable(SDFRefine ${APP_SOURCES} ${IMGUI_SOURCES})
