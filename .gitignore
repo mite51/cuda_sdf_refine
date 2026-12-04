@@ -1,0 +1,17 @@
+# Build artifacts
+build/
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.obj
+
+# Exported meshes
+refined_mesh.obj
+*.stl
+*.ply
+
+# OS / Editor
+.DS_Store
+Thumbs.db
