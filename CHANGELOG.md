@@ -2,6 +2,15 @@
 
 All notable changes to **SDFRefine** are documented in this file.
 
+## [0.1.1] - 2026-12-03
+
+### Fixed
+- **Box UV Stretching & Triangulation-Dependent Flickering** (`src/sdf/SDFEval.cuh`):
+  - Replaced position-ratio `approxLocalNormal` on `SDF_BOX` / `SDF_ROUNDED_BOX` with the triangle's canonical local-space geometric normal (after `DISP_TWIST`/`DISP_BEND`), fixing wrong face-axis selection on non-cubical boxes (e.g., flat slabs and tall twisted boxes).
+  - Restricted periodic seam wrapping (`adjustUVForSeam`) strictly to periodic UV axes (`U` on spheres/cylinders/cones/prisms, `U` and `V` on torus) so large planar box triangles spanning `> 1.0` unit no longer wrap and flicker when triangulation changes.
+- **Thin-Wall Crease Projection Spikes** (`src/sdf/SDFEval.cuh`):
+  - Guarded the 2-plane intersection fallback in `projectPointToSurface()` to ignore nearly anti-parallel opposing thin-wall normals (`dot(n, prevN) <= -0.35`) and verify that the candidate intersection actually reduces `|f(p)|` before accepting it. Cut Scene 4 max SDF error from `0.042` to `0.0064` with zero regressions.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

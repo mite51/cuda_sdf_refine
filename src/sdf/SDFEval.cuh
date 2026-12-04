@@ -354,8 +354,10 @@ __device__ inline float3 projectPointToSurface(
         float3 n = evalSDFRawGrad(p, scene, gradEps, gMag);
         float denom = fmaxf(gMag, 0.25f);
 
-        // Detect sharp crease oscillation (gradient flipped significantly between iterations)
-        if (it > 0 && dot3(n, prevN) < 0.72f) {
+        // Detect sharp crease oscillation (gradient turned sharply between iterations,
+        // but reject nearly anti-parallel opposing thin-wall normals where 2-plane intersection shoots off)
+        float nDot = dot3(n, prevN);
+        if (it > 0 && nDot < 0.72f && nDot > -0.35f) {
             hitCrease = true;
             // Intersect the two tangent planes: prevN·(x - prevP_surf) = 0 and n·(x - p_surf) = 0
             // anchored by 3rd plane along crease direction through midpoint
@@ -376,7 +378,7 @@ __device__ inline float3 projectPointToSurface(
                 if (solve3x3(A, b, sol)) {
                     float3 cand = make_float3(sol[0], sol[1], sol[2]);
                     float3 delta = cand - pStart;
-                    if (len3(delta) <= maxStepRadius) {
+                    if (len3(delta) <= maxStepRadius && fabsf(evalSDFDist(cand, scene)) < fabsf(d)) {
                         p = cand;
                         break;
                     }
@@ -438,9 +440,9 @@ __device__ inline float3 approxLocalNormal(float3 localPos, const SDFPrimitive& 
     }
     return normalize3(localPos);
 }
-__device__ inline float2 adjustUVForSeam(float2 uv, float2 ref) {
-    if (fabsf(uv.x - ref.x) > 0.5f) uv.x += (uv.x < ref.x) ? 1.0f : -1.0f;
-    if (fabsf(uv.y - ref.y) > 0.5f) uv.y += (uv.y < ref.y) ? 1.0f : -1.0f;
+__device__ inline float2 adjustUVForSeam(float2 uv, float2 ref, bool wrapU, bool wrapV) {
+    if (wrapU && fabsf(uv.x - ref.x) > 0.5f) uv.x += (uv.x < ref.x) ? 1.0f : -1.0f;
+    if (wrapV && fabsf(uv.y - ref.y) > 0.5f) uv.y += (uv.y < ref.y) ? 1.0f : -1.0f;
     return uv;
 }
 __device__ inline float2 transformUV(float2 uv, float2 sc, float2 off, float rot) {
@@ -458,17 +460,39 @@ __device__ inline void computeTriangleUVs(const float3 worldPos[3], const SDFPri
     for (int i = 0; i < 3; ++i) {
         float3 p = worldPos[i] - prim.position;
         p = invRotateVector(p, prim.rotation);
-        localPos[i] = make_float3(p.x / prim.scale.x, p.y / prim.scale.y, p.z / prim.scale.z);
+        p = make_float3(p.x / prim.scale.x, p.y / prim.scale.y, p.z / prim.scale.z);
+        // Apply domain warps so UVs stick to canonical untwisted/unbent primitive faces
+        if (prim.displacement == DISP_TWIST)      p = dispTwist(p, prim.dispParams[0]);
+        else if (prim.displacement == DISP_BEND)  p = dispBend(p, prim.dispParams[0]);
+        localPos[i] = p;
     }
 
-    float3 refLocalN = approxLocalNormal((localPos[0] + localPos[1] + localPos[2]) * (1.0f / 3.0f), prim);
+    // For boxes, use the triangle's geometric normal in canonical local space so non-cubical
+    // slabs/tall boxes pick the exact face axis and never flicker across diagonals.
+    float3 refLocalN;
+    if (prim.type == SDF_BOX || prim.type == SDF_ROUNDED_BOX) {
+        float3 triN = cross3(localPos[1] - localPos[0], localPos[2] - localPos[0]);
+        float tl = len3(triN);
+        if (tl > 1e-7f) {
+            refLocalN = triN * (1.0f / tl);
+        } else {
+            float3 c = (localPos[0] + localPos[1] + localPos[2]) * (1.0f / 3.0f);
+            float3 ext = make_float3(fmaxf(prim.params[0], 1e-4f), fmaxf(prim.params[1], 1e-4f), fmaxf(prim.params[2], 1e-4f));
+            refLocalN = make_float3(c.x / ext.x, c.y / ext.y, c.z / ext.z);
+        }
+    } else {
+        refLocalN = approxLocalNormal((localPos[0] + localPos[1] + localPos[2]) * (1.0f / 3.0f), prim);
+    }
+
+    bool wrapU = false;
+    bool wrapV = false;
     #pragma unroll
     for (int i = 0; i < 3; ++i) {
         float2 uv = make_float2(0.0f, 0.0f);
         switch (prim.type) {
             case SDF_SPHERE:
             case SDF_ELLIPSOID:
-                uv = uvSphere(localPos[i]); break;
+                uv = uvSphere(localPos[i]); wrapU = true; break;
             case SDF_BOX:
             case SDF_ROUNDED_BOX:
             case SDF_OCTOHEDRON:
@@ -478,25 +502,28 @@ __device__ inline void computeTriangleUVs(const float3 worldPos[3], const SDFPri
             case SDF_CONE:
             case SDF_ROUNDED_CONE:
             case SDF_CAPSULE:
-                uv = uvCylinder(localPos[i], prim.params[0]); break;
+                uv = uvCylinder(localPos[i], prim.params[0]); wrapU = true; break;
             case SDF_TORUS:
-                uv = uvTorus(localPos[i], prim.params[0]); break;
+                uv = uvTorus(localPos[i], prim.params[0]); wrapU = true; wrapV = true; break;
             case SDF_HEX_PRISM:
             case SDF_TRIANGULAR_PRISM:
-                uv = uvCylinder(localPos[i], prim.params[1]); break;
+                uv = uvCylinder(localPos[i], prim.params[1]); wrapU = true; break;
             default:
                 uv = make_float2(localPos[i].x * 0.5f + 0.5f, localPos[i].y * 0.5f + 0.5f); break;
         }
         outUVs[i] = uv;
     }
 
-    outUVs[1] = adjustUVForSeam(outUVs[1], outUVs[0]);
-    outUVs[2] = adjustUVForSeam(outUVs[2], outUVs[0]);
-    float d01 = fabsf(outUVs[0].x - outUVs[1].x) + fabsf(outUVs[0].y - outUVs[1].y);
-    float d02 = fabsf(outUVs[0].x - outUVs[2].x) + fabsf(outUVs[0].y - outUVs[2].y);
-    float d12 = fabsf(outUVs[1].x - outUVs[2].x) + fabsf(outUVs[1].y - outUVs[2].y);
-    if (d01 > 0.5f && d02 > 0.5f && d12 < 0.5f) {
-        outUVs[0] = adjustUVForSeam(outUVs[0], outUVs[1]);
+    // Only apply periodic seam wrapping on periodic axes (never on planar uvBox triangles!)
+    if (wrapU || wrapV) {
+        outUVs[1] = adjustUVForSeam(outUVs[1], outUVs[0], wrapU, wrapV);
+        outUVs[2] = adjustUVForSeam(outUVs[2], outUVs[0], wrapU, wrapV);
+        float d01 = (wrapU ? fabsf(outUVs[0].x - outUVs[1].x) : 0.0f) + (wrapV ? fabsf(outUVs[0].y - outUVs[1].y) : 0.0f);
+        float d02 = (wrapU ? fabsf(outUVs[0].x - outUVs[2].x) : 0.0f) + (wrapV ? fabsf(outUVs[0].y - outUVs[2].y) : 0.0f);
+        float d12 = (wrapU ? fabsf(outUVs[1].x - outUVs[2].x) : 0.0f) + (wrapV ? fabsf(outUVs[1].y - outUVs[2].y) : 0.0f);
+        if (d01 > 0.5f && d02 > 0.5f && d12 < 0.5f) {
+            outUVs[0] = adjustUVForSeam(outUVs[0], outUVs[1], wrapU, wrapV);
+        }
     }
 
     #pragma unroll
