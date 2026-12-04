@@ -2,6 +2,18 @@
 
 All notable changes to **SDFRefine** are documented in this file.
 
+## [0.2.0] - 2026-12-03
+
+### Added
+- **Manifold Multi-Vertex Cells with Exact Asymptotic Decider** (`src/mesh/CoarseDualMesh.cu`, `src/mesh/AdaptiveMesh.cuh`, `src/main.cpp`):
+  - Added 6-face Union-Find edge-component partitioning (`computeCellEdgeComponents`) that separates multi-sheet / close-shape / thin-wall coarse cells into 1–4 independent vertices instead of pinching them into a single shared vertex.
+  - Added exact **Asymptotic Decider** disambiguation on saddle faces (`evalSDFDist(faceCenter)`), guaranteeing 100% consistent topology across adjacent cells for both thin solid bridges and thin air gaps.
+  - Packed per-edge component tags into a single `uint32_t` per cell (`d_cellEdgeCompMask`) and wired quad emission to index exact sheet vertices per local cube edge (`0..11`).
+  - Added live **`Manifold Multi-Vertex Cells`** toggle in Stage 1 of the ImGui panel (ON by default).
+  - Benchmark impact (all 4 scenes at $24^3$ now beat $96^3$ uniform DC on Max SDF Error with 4.3×–6.7× fewer triangles and 0 topology errors):
+    - Scene 3 (`Twisted Multi-Mat`): MaxErr dropped **5.5×** (`0.0479 -> 0.0088`).
+    - Scene 4 (`Thin Torus + Cutouts`): Eliminated the `0.00°` degenerate pinch, dropped MaxErr to `0.0053`, and cut slivers from `409` down to `264` (nearly 3× fewer slivers than $96^3$ DC).
+
 ## [0.1.1] - 2026-12-03
 
 ### Fixed

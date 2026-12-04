@@ -15,6 +15,113 @@ __constant__ int cCubeEdges[12][2] = {
     {0, 4}, {1, 5}, {2, 6}, {3, 7}
 };
 
+// 6 cube faces in cyclic corner order and matching edge IDs (for Manifold Multi-Vertex Cells)
+__constant__ int cCubeFaceCorners[6][4] = {
+    {0, 1, 2, 3}, // Z=0
+    {4, 5, 6, 7}, // Z=1
+    {0, 1, 5, 4}, // Y=0
+    {3, 2, 6, 7}, // Y=1
+    {0, 3, 7, 4}, // X=0
+    {1, 2, 6, 5}  // X=1
+};
+
+__constant__ int cCubeFaceEdges[6][4] = {
+    {0, 1, 2, 3},
+    {4, 5, 6, 7},
+    {0, 9, 4, 8},
+    {2, 10, 6, 11},
+    {3, 11, 7, 8},
+    {1, 10, 5, 9}
+};
+
+__device__ __forceinline__ float3 getCornerPos(const CoarseGridGPU& g, int x, int y, int z) {
+    return make_float3(g.origin.x + x * g.cellSize,
+                       g.origin.y + y * g.cellSize,
+                       g.origin.z + z * g.cellSize);
+}
+
+// Partition a cell's sign-changing cube edges into 1..4 manifold surface sheets using
+// 6-face Union-Find + exact Asymptotic Decider (evalSDFDist at face center) on saddle faces.
+__device__ inline int computeCellEdgeComponents(
+    unsigned char mask, const CoarseGridGPU& g, int4 xyz, const SDFSceneGPU& scene,
+    uint32_t& outPackedEdgeComp)
+{
+    int parent[12];
+    bool active[12];
+    #pragma unroll
+    for (int e = 0; e < 12; ++e) {
+        parent[e] = e;
+        int c1 = cCubeEdges[e][0], c2 = cCubeEdges[e][1];
+        active[e] = (((mask >> c1) & 1) != ((mask >> c2) & 1));
+    }
+
+    auto findRoot = [&](int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    auto unite = [&](int a, int b) {
+        int ra = findRoot(a), rb = findRoot(b);
+        if (ra != rb) parent[rb] = ra;
+    };
+
+    #pragma unroll
+    for (int f = 0; f < 6; ++f) {
+        int fe[4] = { cCubeFaceEdges[f][0], cCubeFaceEdges[f][1], cCubeFaceEdges[f][2], cCubeFaceEdges[f][3] };
+        int actIdx[4];
+        int cnt = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (active[fe[i]]) actIdx[cnt++] = fe[i];
+        }
+        if (cnt == 2) {
+            unite(actIdx[0], actIdx[1]);
+        } else if (cnt == 4) {
+            // Face saddle: disambiguate consistently between both adjacent cells using exact SDF at face center!
+            int fc0 = cCubeFaceCorners[f][0], fc1 = cCubeFaceCorners[f][1];
+            int fc2 = cCubeFaceCorners[f][2], fc3 = cCubeFaceCorners[f][3];
+            float3 p0 = getCornerPos(g, xyz.x + cCubeCorners[fc0][0], xyz.y + cCubeCorners[fc0][1], xyz.z + cCubeCorners[fc0][2]);
+            float3 p1 = getCornerPos(g, xyz.x + cCubeCorners[fc1][0], xyz.y + cCubeCorners[fc1][1], xyz.z + cCubeCorners[fc1][2]);
+            float3 p2 = getCornerPos(g, xyz.x + cCubeCorners[fc2][0], xyz.y + cCubeCorners[fc2][1], xyz.z + cCubeCorners[fc2][2]);
+            float3 p3 = getCornerPos(g, xyz.x + cCubeCorners[fc3][0], xyz.y + cCubeCorners[fc3][1], xyz.z + cCubeCorners[fc3][2]);
+            float3 faceCenter = (p0 + p1 + p2 + p3) * 0.25f;
+            bool centerOut = (evalSDFDist(faceCenter, scene) > 0.0f);
+            bool c0Out = (((mask >> fc0) & 1) != 0);
+            if (centerOut != c0Out) {
+                // Isolate corners c0 and c2
+                unite(fe[3], fe[0]);
+                unite(fe[1], fe[2]);
+            } else {
+                // Isolate corners c1 and c3
+                unite(fe[0], fe[1]);
+                unite(fe[2], fe[3]);
+            }
+        }
+    }
+
+    int rootMap[12];
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) rootMap[i] = -1;
+
+    int numComps = 0;
+    uint32_t packed = 0;
+    #pragma unroll
+    for (int e = 0; e < 12; ++e) {
+        if (!active[e]) continue;
+        int r = findRoot(e);
+        if (rootMap[r] < 0) {
+            rootMap[r] = (numComps < 4) ? numComps : 3;
+            if (numComps < 4) numComps++;
+        }
+        packed |= ((uint32_t)(rootMap[r] & 3) << (e * 2));
+    }
+
+    outPackedEdgeComp = packed;
+    return numComps;
+}
+
 __device__ __forceinline__ int4 getGlobalCoordsFromBlock(int blockIndex, int tid, const CoarseGridGPU& g) {
     int bx = blockIndex % g.blocksDim.x;
     int tmp = blockIndex / g.blocksDim.x;
@@ -31,12 +138,6 @@ __device__ __forceinline__ int4 getGlobalCoordsFromBlock(int blockIndex, int tid
 
 __device__ __forceinline__ bool cellOutOfBounds(const CoarseGridGPU& g, int4 xyz) {
     return (xyz.x >= (int)g.width - 1 || xyz.y >= (int)g.height - 1 || xyz.z >= (int)g.depth - 1);
-}
-
-__device__ __forceinline__ float3 getCornerPos(const CoarseGridGPU& g, int x, int y, int z) {
-    return make_float3(g.origin.x + x * g.cellSize,
-                       g.origin.y + y * g.cellSize,
-                       g.origin.z + z * g.cellSize);
 }
 
 __device__ __forceinline__ bool lookupPackedCell(const CoarseGridGPU& g, int cx, int cy, int cz, int& outPacketIdx) {
@@ -101,8 +202,8 @@ __global__ void kBuildBlockToActiveMap(CoarseGridGPU g, int numActiveBlocks) {
     }
 }
 
-// 2. Mark sign-changing cells in active blocks
-__global__ void kMarkSurfaceCells(CoarseGridGPU g, SDFSceneGPU scene, int numActiveBlocks) {
+// 2. Mark sign-changing cells in active blocks (and partition into 1..4 manifold sheets if enabled)
+__global__ void kMarkSurfaceCells(CoarseGridGPU g, SDFSceneGPU scene, int numActiveBlocks, bool useManifoldCells) {
     int ab = blockIdx.x;
     if (ab >= numActiveBlocks) return;
     int tid = threadIdx.x;
@@ -111,6 +212,7 @@ __global__ void kMarkSurfaceCells(CoarseGridGPU g, SDFSceneGPU scene, int numAct
 
     if (cellOutOfBounds(g, xyz)) {
         g.d_cornerMasks[packetIdx] = 0;
+        g.d_cellEdgeCompMask[packetIdx] = 0;
         g.d_cellCounts[packetIdx] = 0;
         return;
     }
@@ -124,7 +226,18 @@ __global__ void kMarkSurfaceCells(CoarseGridGPU g, SDFSceneGPU scene, int numAct
     }
 
     g.d_cornerMasks[packetIdx] = mask;
-    g.d_cellCounts[packetIdx] = (mask == 0x00 || mask == 0xFF) ? 0u : 1u;
+    if (mask == 0x00 || mask == 0xFF) {
+        g.d_cellEdgeCompMask[packetIdx] = 0;
+        g.d_cellCounts[packetIdx] = 0u;
+    } else if (!useManifoldCells) {
+        g.d_cellEdgeCompMask[packetIdx] = 0;
+        g.d_cellCounts[packetIdx] = 1u;
+    } else {
+        uint32_t packed = 0;
+        int numComps = computeCellEdgeComponents(mask, g, xyz, scene, packed);
+        g.d_cellEdgeCompMask[packetIdx] = packed;
+        g.d_cellCounts[packetIdx] = (unsigned int)numComps;
+    }
 }
 
 // Regularized QEF solver (ported from CudaSDF)
@@ -151,19 +264,20 @@ __device__ inline bool solveCellQEF(const float3* pts, const float3* ns, int m, 
     return true;
 }
 
-// 3. Solve coarse vertex positions (A/B mode: Surface Nets vs Dual Contouring QEF)
+// 3. Solve coarse vertex positions per manifold sheet component (A/B mode: Surface Nets vs Dual Contouring QEF)
 __global__ void kSolveCoarseVertices(CoarseGridGPU g, AdaptiveMeshGPU mesh, SDFSceneGPU scene, int numActiveBlocks, int baseMode) {
     int ab = blockIdx.x;
     if (ab >= numActiveBlocks) return;
     int tid = threadIdx.x;
     int packetIdx = ab * SDF_BLOCK_SIZE_CUBED + tid;
-    if (g.d_cellCounts[packetIdx] == 0) return;
+    unsigned int numComps = g.d_cellCounts[packetIdx];
+    if (numComps == 0) return;
 
     int4 xyz = getGlobalCoordsFromBlock(g.d_activeBlocks[ab], tid, g);
     if (cellOutOfBounds(g, xyz)) return;
 
-    unsigned int vIdx = g.d_cellVertexOffsets[packetIdx];
-    if ((int)vIdx >= mesh.maxVerts) return;
+    unsigned int vBase = g.d_cellVertexOffsets[packetIdx];
+    if ((int)(vBase + numComps - 1) >= mesh.maxVerts) return;
 
     float cubeVal[8];
     unsigned char mask = 0;
@@ -175,105 +289,121 @@ __global__ void kSolveCoarseVertices(CoarseGridGPU g, AdaptiveMeshGPU mesh, SDFS
         if (d > 0.0f) mask |= (1u << i);
     }
 
-    float3 pts[12], ns[12];
-    int m = 0;
-    float3 sumP = make_float3(0, 0, 0);
+    uint32_t edgeCompMask = g.d_cellEdgeCompMask[packetIdx];
+    float3 cellMin = getCornerPos(g, xyz.x, xyz.y, xyz.z);
+    float3 cellMax = cellMin + make_float3(g.cellSize, g.cellSize, g.cellSize);
 
+    // Precompute edge crossings once for all components in this cell
+    float3 edgePts[12], edgeNs[12];
+    bool edgeCross[12];
     #pragma unroll
     for (int e = 0; e < 12; ++e) {
         int c1 = cCubeEdges[e][0], c2 = cCubeEdges[e][1];
-        if (((mask >> c1) & 1) == ((mask >> c2) & 1)) continue;
+        edgeCross[e] = (((mask >> c1) & 1) != ((mask >> c2) & 1));
+        if (!edgeCross[e]) continue;
         float t = safeEdgeT(cubeVal[c1], cubeVal[c2]);
         float3 p1 = getCornerPos(g, xyz.x + cCubeCorners[c1][0], xyz.y + cCubeCorners[c1][1], xyz.z + cCubeCorners[c1][2]);
         float3 p2 = getCornerPos(g, xyz.x + cCubeCorners[c2][0], xyz.y + cCubeCorners[c2][1], xyz.z + cCubeCorners[c2][2]);
-        float3 p = mix3(p1, p2, t);
-        pts[m] = p;
+        edgePts[e] = mix3(p1, p2, t);
         if (baseMode == (int)CoarseBaseMode::DualContouringQEF) {
-            ns[m] = evalSDFGradient(p, scene, g.cellSize * 0.002f);
+            edgeNs[e] = evalSDFGradient(edgePts[e], scene, g.cellSize * 0.002f);
         }
-        sumP = sumP + p;
-        m++;
     }
 
-    float3 cellMin = getCornerPos(g, xyz.x, xyz.y, xyz.z);
-    float3 cellMax = cellMin + make_float3(g.cellSize, g.cellSize, g.cellSize);
-    float3 centroid = (m > 0) ? (sumP * (1.0f / (float)m)) : (cellMin + make_float3(0.5f, 0.5f, 0.5f) * g.cellSize);
-    float3 x = centroid;
+    // Solve each sheet component independently so close shapes never merge or pinch!
+    for (unsigned int comp = 0; comp < numComps; ++comp) {
+        float3 pts[12], ns[12];
+        int m = 0;
+        float3 sumP = make_float3(0, 0, 0);
 
-    if (baseMode == (int)CoarseBaseMode::SurfaceNets) {
-        // Surface Nets: edge-crossing average + gentle projection onto f=0 clamped to cell
-        x = projectPointToSurface(centroid, scene, g.cellSize * 0.45f, 3, g.cellSize * 0.002f);
-        x = clamp3(x, cellMin, cellMax);
-    } else {
-        // Dual Contouring: normal-clustered 2/3-plane intersection + regularized QEF fallback (CudaSDF)
-        float3 clusterN[3] = {make_float3(0,0,0), make_float3(0,0,0), make_float3(0,0,0)};
-        float3 clusterP[3] = {make_float3(0,0,0), make_float3(0,0,0), make_float3(0,0,0)};
-        int clusterC[3] = {0, 0, 0};
-        int k = 0;
-
-        for (int i = 0; i < m; ++i) {
-            float3 n = normalize3(ns[i]);
-            int best = -1;
-            float bestDot = -1.0f;
-            for (int ci = 0; ci < k; ++ci) {
-                float d = fabsf(dot3(normalize3(clusterN[ci]), n));
-                if (d > bestDot) { bestDot = d; best = ci; }
-            }
-            if (best >= 0 && bestDot > 0.92f) {
-                clusterN[best] = clusterN[best] + n;
-                clusterP[best] = clusterP[best] + pts[i];
-                clusterC[best]++;
-            } else if (k < 3) {
-                clusterN[k] = n; clusterP[k] = pts[i]; clusterC[k] = 1; k++;
-            } else {
-                clusterN[best] = clusterN[best] + n;
-                clusterP[best] = clusterP[best] + pts[i];
-                clusterC[best]++;
-            }
+        #pragma unroll
+        for (int e = 0; e < 12; ++e) {
+            if (!edgeCross[e]) continue;
+            unsigned int ec = (edgeCompMask >> (e * 2)) & 3u;
+            if (numComps > 1 && ec != comp) continue;
+            pts[m] = edgePts[e];
+            ns[m]  = edgeNs[e];
+            sumP = sumP + edgePts[e];
+            m++;
         }
 
-        bool solved = false;
-        if (k >= 2 && clusterC[0] >= 2 && clusterC[1] >= 2) {
-            float3 n1 = normalize3(clusterN[0]);
-            float3 n2 = normalize3(clusterN[1]);
-            float d12 = fabsf(dot3(n1, n2));
-            if (k >= 3 && clusterC[2] >= 2) {
-                float3 n3 = normalize3(clusterN[2]);
-                if (d12 < 0.80f && fabsf(dot3(n1, n3)) < 0.80f && fabsf(dot3(n2, n3)) < 0.80f) {
-                    float A[9] = {n1.x, n1.y, n1.z, n2.x, n2.y, n2.z, n3.x, n3.y, n3.z};
-                    float b[3] = {dot3(n1, clusterP[0] * (1.0f / clusterC[0])),
-                                  dot3(n2, clusterP[1] * (1.0f / clusterC[1])),
-                                  dot3(n3, clusterP[2] * (1.0f / clusterC[2]))};
-                    float sol[3];
-                    if (solve3x3(A, b, sol)) { x = make_float3(sol[0], sol[1], sol[2]); solved = true; }
+        float3 centroid = (m > 0) ? (sumP * (1.0f / (float)m)) : (cellMin + make_float3(0.5f, 0.5f, 0.5f) * g.cellSize);
+        float3 x = centroid;
+
+        if (baseMode == (int)CoarseBaseMode::SurfaceNets) {
+            x = projectPointToSurface(centroid, scene, g.cellSize * 0.45f, 3, g.cellSize * 0.002f);
+            x = clamp3(x, cellMin, cellMax);
+        } else {
+            float3 clusterN[3] = {make_float3(0,0,0), make_float3(0,0,0), make_float3(0,0,0)};
+            float3 clusterP[3] = {make_float3(0,0,0), make_float3(0,0,0), make_float3(0,0,0)};
+            int clusterC[3] = {0, 0, 0};
+            int k = 0;
+
+            for (int i = 0; i < m; ++i) {
+                float3 n = normalize3(ns[i]);
+                int best = -1;
+                float bestDot = -1.0f;
+                for (int ci = 0; ci < k; ++ci) {
+                    float d = fabsf(dot3(normalize3(clusterN[ci]), n));
+                    if (d > bestDot) { bestDot = d; best = ci; }
+                }
+                if (best >= 0 && bestDot > 0.92f) {
+                    clusterN[best] = clusterN[best] + n;
+                    clusterP[best] = clusterP[best] + pts[i];
+                    clusterC[best]++;
+                } else if (k < 3) {
+                    clusterN[k] = n; clusterP[k] = pts[i]; clusterC[k] = 1; k++;
+                } else {
+                    clusterN[best] = clusterN[best] + n;
+                    clusterP[best] = clusterP[best] + pts[i];
+                    clusterC[best]++;
                 }
             }
-            if (!solved && d12 < 0.75f) {
-                float3 nEdge = cross3(n1, n2);
-                if (len3(nEdge) > 1e-5f) {
-                    nEdge = normalize3(nEdge);
-                    float A[9] = {n1.x, n1.y, n1.z, n2.x, n2.y, n2.z, nEdge.x, nEdge.y, nEdge.z};
-                    float b[3] = {dot3(n1, clusterP[0] * (1.0f / clusterC[0])),
-                                  dot3(n2, clusterP[1] * (1.0f / clusterC[1])),
-                                  dot3(nEdge, centroid)};
-                    float sol[3];
-                    if (solve3x3(A, b, sol)) { x = make_float3(sol[0], sol[1], sol[2]); solved = true; }
+
+            bool solved = false;
+            if (k >= 2 && clusterC[0] >= 2 && clusterC[1] >= 2) {
+                float3 n1 = normalize3(clusterN[0]);
+                float3 n2 = normalize3(clusterN[1]);
+                float d12 = fabsf(dot3(n1, n2));
+                if (k >= 3 && clusterC[2] >= 2) {
+                    float3 n3 = normalize3(clusterN[2]);
+                    if (d12 < 0.80f && fabsf(dot3(n1, n3)) < 0.80f && fabsf(dot3(n2, n3)) < 0.80f) {
+                        float A[9] = {n1.x, n1.y, n1.z, n2.x, n2.y, n2.z, n3.x, n3.y, n3.z};
+                        float b[3] = {dot3(n1, clusterP[0] * (1.0f / clusterC[0])),
+                                      dot3(n2, clusterP[1] * (1.0f / clusterC[1])),
+                                      dot3(n3, clusterP[2] * (1.0f / clusterC[2]))};
+                        float sol[3];
+                        if (solve3x3(A, b, sol)) { x = make_float3(sol[0], sol[1], sol[2]); solved = true; }
+                    }
+                }
+                if (!solved && d12 < 0.75f) {
+                    float3 nEdge = cross3(n1, n2);
+                    if (len3(nEdge) > 1e-5f) {
+                        nEdge = normalize3(nEdge);
+                        float A[9] = {n1.x, n1.y, n1.z, n2.x, n2.y, n2.z, nEdge.x, nEdge.y, nEdge.z};
+                        float b[3] = {dot3(n1, clusterP[0] * (1.0f / clusterC[0])),
+                                      dot3(n2, clusterP[1] * (1.0f / clusterC[1])),
+                                      dot3(nEdge, centroid)};
+                        float sol[3];
+                        if (solve3x3(A, b, sol)) { x = make_float3(sol[0], sol[1], sol[2]); solved = true; }
+                    }
                 }
             }
+            if (!solved) {
+                solveCellQEF(pts, ns, m, 0.05f, centroid, x);
+            }
+            x = clamp3(x, cellMin, cellMax);
         }
-        if (!solved) {
-            solveCellQEF(pts, ns, m, 0.05f, centroid, x);
-        }
-        x = clamp3(x, cellMin, cellMax);
+
+        unsigned int vIdx = vBase + comp;
+        float dOut; float3 colOut, lpOut; int pidOut;
+        evalSDF(x, scene, dOut, colOut, pidOut, lpOut);
+
+        mesh.d_vPos[vIdx] = x;
+        mesh.d_vNormal[vIdx] = evalSDFGradient(x, scene, g.cellSize * 0.002f);
+        mesh.d_vPrimID[vIdx] = pidOut;
+        mesh.d_vFeature[vIdx] = VERT_SMOOTH;
     }
-
-    float dOut; float3 colOut, lpOut; int pidOut;
-    evalSDF(x, scene, dOut, colOut, pidOut, lpOut);
-
-    mesh.d_vPos[vIdx] = x;
-    mesh.d_vNormal[vIdx] = evalSDFGradient(x, scene, g.cellSize * 0.002f);
-    mesh.d_vPrimID[vIdx] = pidOut;
-    mesh.d_vFeature[vIdx] = VERT_SMOOTH;
 }
 
 // 4. Count quads per active cell
@@ -395,12 +525,12 @@ __global__ void kEmitCoarseTriangles(CoarseGridGPU g, AdaptiveMeshGPU mesh, SDFS
 
     unsigned int triWrite = g.d_quadOffsets[packetIdx] * 2;
 
-    auto emitQuad = [&](int p0, int p1, int p2, int p3) {
+    auto emitQuad = [&](int p0, int e0, int p1, int e1, int p2, int e2, int p3, int e3) {
         if (!isSurf(p0) || !isSurf(p1) || !isSurf(p2) || !isSurf(p3)) return;
-        int i0 = (int)g.d_cellVertexOffsets[p0];
-        int i1 = (int)g.d_cellVertexOffsets[p1];
-        int i2 = (int)g.d_cellVertexOffsets[p2];
-        int i3 = (int)g.d_cellVertexOffsets[p3];
+        int i0 = (int)g.d_cellVertexOffsets[p0] + (int)((g.d_cellEdgeCompMask[p0] >> (e0 * 2)) & 3u);
+        int i1 = (int)g.d_cellVertexOffsets[p1] + (int)((g.d_cellEdgeCompMask[p1] >> (e1 * 2)) & 3u);
+        int i2 = (int)g.d_cellVertexOffsets[p2] + (int)((g.d_cellEdgeCompMask[p2] >> (e2 * 2)) & 3u);
+        int i3 = (int)g.d_cellVertexOffsets[p3] + (int)((g.d_cellEdgeCompMask[p3] >> (e3 * 2)) & 3u);
         if ((int)triWrite + 1 >= mesh.maxTris) return;
 
         bool useDiagB = false;
@@ -427,37 +557,37 @@ __global__ void kEmitCoarseTriangles(CoarseGridGPU g, AdaptiveMeshGPU mesh, SDFS
         triWrite += 2;
     };
 
-    // X edge (0-1): outward +X if s0==0 && s1==1 -> CCW (A, B, D, C)
+    // X edge (0-1): pA->edge 0, pB->edge 2, pC->edge 4, pD->edge 6
     if ((((mask >> 1) & 1) != (unsigned char)s0) && xyz.y > 0 && xyz.z > 0) {
         int pA, pB, pC, pD;
         if (lookupPackedCell(g, xyz.x, xyz.y, xyz.z, pA) &&
             lookupPackedCell(g, xyz.x, xyz.y - 1, xyz.z, pB) &&
             lookupPackedCell(g, xyz.x, xyz.y, xyz.z - 1, pC) &&
             lookupPackedCell(g, xyz.x, xyz.y - 1, xyz.z - 1, pD)) {
-            if (!s0) emitQuad(pA, pB, pD, pC);
-            else     emitQuad(pA, pC, pD, pB);
+            if (!s0) emitQuad(pA, 0, pB, 2, pD, 6, pC, 4);
+            else     emitQuad(pA, 0, pC, 4, pD, 6, pB, 2);
         }
     }
-    // Y edge (0-3): outward +Y if s0==0 && s3==1 -> CCW (A, C, D, B)
+    // Y edge (0-3): pA->edge 3, pB->edge 1, pC->edge 7, pD->edge 5
     if ((((mask >> 3) & 1) != (unsigned char)s0) && xyz.x > 0 && xyz.z > 0) {
         int pA, pB, pC, pD;
         if (lookupPackedCell(g, xyz.x, xyz.y, xyz.z, pA) &&
             lookupPackedCell(g, xyz.x - 1, xyz.y, xyz.z, pB) &&
             lookupPackedCell(g, xyz.x, xyz.y, xyz.z - 1, pC) &&
             lookupPackedCell(g, xyz.x - 1, xyz.y, xyz.z - 1, pD)) {
-            if (!s0) emitQuad(pA, pC, pD, pB);
-            else     emitQuad(pA, pB, pD, pC);
+            if (!s0) emitQuad(pA, 3, pC, 7, pD, 5, pB, 1);
+            else     emitQuad(pA, 3, pB, 1, pD, 5, pC, 7);
         }
     }
-    // Z edge (0-4): outward +Z if s0==0 && s4==1 -> CCW (A, B, D, C)
+    // Z edge (0-4): pA->edge 8, pB->edge 9, pC->edge 11, pD->edge 10
     if ((((mask >> 4) & 1) != (unsigned char)s0) && xyz.x > 0 && xyz.y > 0) {
         int pA, pB, pC, pD;
         if (lookupPackedCell(g, xyz.x, xyz.y, xyz.z, pA) &&
             lookupPackedCell(g, xyz.x - 1, xyz.y, xyz.z, pB) &&
             lookupPackedCell(g, xyz.x, xyz.y - 1, xyz.z, pC) &&
             lookupPackedCell(g, xyz.x - 1, xyz.y - 1, xyz.z, pD)) {
-            if (!s0) emitQuad(pA, pB, pD, pC);
-            else     emitQuad(pA, pC, pD, pB);
+            if (!s0) emitQuad(pA, 8, pB, 9, pD, 10, pC, 11);
+            else     emitQuad(pA, 8, pC, 11, pD, 10, pB, 9);
         }
     }
 }
@@ -596,7 +726,7 @@ extern "C" void launchStage1ScoutAndExtract(
 
     cudaEventRecord(ev1);
     kBuildBlockToActiveMap<<<(activeBlocks + 255) / 256, 256>>>(g, activeBlocks);
-    kMarkSurfaceCells<<<activeBlocks, SDF_BLOCK_SIZE_CUBED>>>(g, scene, activeBlocks);
+    kMarkSurfaceCells<<<activeBlocks, SDF_BLOCK_SIZE_CUBED>>>(g, scene, activeBlocks, params.useManifoldCells);
     cub::DeviceScan::ExclusiveSum(mesh.d_cubTemp, mesh.cubTempBytes, g.d_cellCounts, g.d_cellVertexOffsets, totalCells);
 
     unsigned int lastCount = 0, lastOff = 0;

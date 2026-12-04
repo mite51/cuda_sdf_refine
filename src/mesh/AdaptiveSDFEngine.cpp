@@ -121,7 +121,7 @@ void AdaptiveSDFEngine::AllocateMeshBuffers(int maxVerts, int maxTris) {
 void AdaptiveSDFEngine::FreeCoarseGrid() {
     auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     f(m_grid.d_activeBlocks); f(m_grid.d_activeBlockCount); f(m_grid.d_blockToActiveId);
-    f(m_grid.d_cornerMasks); f(m_grid.d_cellCounts); f(m_grid.d_cellVertexOffsets);
+    f(m_grid.d_cornerMasks); f(m_grid.d_cellEdgeCompMask); f(m_grid.d_cellCounts); f(m_grid.d_cellVertexOffsets);
     f(m_grid.d_quadCounts); f(m_grid.d_quadOffsets);
     m_currentGridRes = 0;
 }
@@ -163,6 +163,7 @@ void AdaptiveSDFEngine::ConfigureCoarseGrid(int gridRes) {
     checkCuda(cudaMalloc(&m_grid.d_activeBlockCount, sizeof(int)), "d_activeBlockCount");
     checkCuda(cudaMalloc(&m_grid.d_blockToActiveId, m_grid.maxBlocks * sizeof(int)), "d_blockToActiveId");
     checkCuda(cudaMalloc(&m_grid.d_cornerMasks, packedCells * sizeof(unsigned char)), "d_cornerMasks");
+    checkCuda(cudaMalloc(&m_grid.d_cellEdgeCompMask, packedCells * sizeof(uint32_t)), "d_cellEdgeCompMask");
     checkCuda(cudaMalloc(&m_grid.d_cellCounts, packedCells * sizeof(unsigned int)), "d_cellCounts");
     checkCuda(cudaMalloc(&m_grid.d_cellVertexOffsets, packedCells * sizeof(unsigned int)), "d_cellVertexOffsets");
     checkCuda(cudaMalloc(&m_grid.d_quadCounts, packedCells * sizeof(unsigned int)), "d_quadCounts");

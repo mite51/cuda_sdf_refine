@@ -49,11 +49,11 @@ During parallel splits and flips, two independent operations may touch opposite 
 
 ### Stage 1: Coarse Indexed Dual Mesh (`src/mesh/CoarseDualMesh.cu`)
 1. `kScoutActiveBlocks` tests each $8^3$ macro-block center against the BVH-SDF (`|d| <= r_block`), skipping empty space.
-2. `kMarkSurfaceCells` + CUB `ExclusiveSum` assigns compact vertex IDs to sign-changing cells.
-3. `kSolveCoarseVertices` supports live A/B switching between:
+2. `kMarkSurfaceCells` evaluates the 8 cell corners and, when `useManifoldCells` is enabled, runs **Manifold Multi-Vertex Cell partitioning** (`computeCellEdgeComponents`): a 6-face Union-Find partitions the cell's sign-changing cube edges into $1..4$ disconnected surface sheets, using an exact **Asymptotic Decider** (`evalSDFDist(faceCenter)`) on saddle faces so adjacent cells always agree on thin solid bridges vs. thin air gaps. Per-edge component IDs pack into a single `uint32_t` (`d_cellEdgeCompMask`), and CUB `ExclusiveSum` allocates $1..4$ contiguous vertex slots per cell.
+3. `kSolveCoarseVertices` solves each sheet component independently (using only that sheet's edge crossings) with live A/B switching between:
    - **Surface Nets**: edge-crossing average + Newton projection clamped to cell bounds.
    - **Dual Contouring QEF**: normal-clustered 2/3-plane intersection with regularized QEF fallback.
-4. `kEmitCoarseTriangles` emits 2 indexed triangles per sign-changing X/Y/Z grid edge with **exact topological sign-transition CCW winding** (ensuring every interior edge is traversed forward in one triangle and backward in the other). When `useFlexiDiag` is enabled, `pickFlexiDiagonal` evaluates both diagonals at 3 edge points + 2 triangle centroids plus normal/material alignment and selects the better split.
+4. `kEmitCoarseTriangles` emits 2 indexed triangles per sign-changing X/Y/Z grid edge, indexing each cell's exact sheet vertex via `(d_cellEdgeCompMask[p] >> (localEdge * 2)) & 3`, with **exact topological sign-transition CCW winding** (ensuring every interior edge is traversed forward in one triangle and backward in the other). When `useFlexiDiag` is enabled, `pickFlexiDiagonal` evaluates both diagonals at 3 edge points + 2 triangle centroids plus normal/material alignment and selects the better split.
 5. **Deterministic Edge Table**: `kEmitHalfEdges` writes canonical 64-bit keys `(min(a,b) << 32) | max(a,b)` with `(triId << 2) | slot`; `cub::DeviceRadixSort::SortPairs` + `ExclusiveSum` deduplicates edges and populates `d_eT0`, `d_eT1`, and `d_tEdges`. Any edge with $>2$ incident triangles is flagged `EDGE_NON_MANIFOLD` and locked from mutation.
 
 ### Stage 2a: Edge & Interior Evaluation (`src/mesh/AdaptiveRefine.cu`)
@@ -87,6 +87,6 @@ During parallel splits and flips, two independent operations may touch opposite 
 
 ## 5. Known Limitations & Future Directions
 
-1. **Sub-Voxel Close Shapes / Thin Walls**: Because Stage 1 places at most one vertex per coarse voxel cell, two distinct surfaces passing through the same coarse cell (e.g., two cutouts separated by less than one voxel) get merged into a single pinched vertex/non-manifold edge. Increasing `Coarse Grid Res` resolves this immediately; an algorithmic fix without raising the global grid would be **targeted 1-level local cell subdivision** only on cells with ambiguous corner signs or opposing normals (adaptive coarse octree).
+1. **Sub-Voxel Unsampled Thin Features**: Manifold Multi-Vertex Cells (`useManifoldCells`) cleanly separate multi-sheet cells whenever coarse corners capture the sign change (thin bridges, close cutouts, saddle faces). However, if a feature is completely thinner than a coarse voxel *without* flipping any coarse corner sign (e.g., a tiny floating island or hairline bridge between two same-sign corners), Stage 1 cannot see it without either a finer coarse grid or a targeted 1-level local octree split on cells where two primitives nearly touch.
 2. **Temporal Coherence During Animation**: Rebuilding from scratch every frame runs in ~5–7 ms on an RTX 4090, which is interactive, though edge flips and triangulations can subtly shift frame-to-frame on moving primitives.
 3. **Small Disconnected Topology**: Features completely smaller than a coarse cell (floating islands or pinholes that don't flip any coarse corner sign) cannot be discovered by edge refinement alone.

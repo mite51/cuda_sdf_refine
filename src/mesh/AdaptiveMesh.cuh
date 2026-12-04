@@ -39,6 +39,7 @@ struct RefinementParams {
     float minEdgeLength = 0.003f;    // Stop splitting below this length
 
     // Feature & algorithm toggles for live A/B comparison
+    bool  useManifoldCells = true;   // Multi-vertex manifold cells w/ Asymptotic Decider (fixes close-shape pinches!)
     bool  useFlexiDiag = true;       // FlexiCubes-style optimal quad diagonal choice
     bool  useCentroidCheck = true;   // Split longest edge if triangle centroid error > threshold
     bool  useMaterialSeams = true;   // Refine & align edges at primID transitions
@@ -95,6 +96,7 @@ struct CoarseGridGPU {
     int*          d_activeBlockCount = nullptr;
     int*          d_blockToActiveId = nullptr;
     unsigned char* d_cornerMasks = nullptr;
+    uint32_t*     d_cellEdgeCompMask = nullptr; // 2 bits per cube edge (0..11) -> sheet component ID (0..3)
     unsigned int* d_cellCounts = nullptr;
     unsigned int* d_cellVertexOffsets = nullptr;
     unsigned int* d_quadCounts = nullptr;

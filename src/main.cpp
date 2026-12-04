@@ -495,6 +495,7 @@ int main(int argc, char** argv) {
         ImGui::SameLine();
         if (ImGui::RadioButton("Dual Contouring QEF", &baseIdx, 1)) { params.baseMode = CoarseBaseMode::DualContouringQEF; dirty = true; }
         if (ImGui::SliderInt("Coarse Grid Res", &params.coarseGridRes, 6, 128)) dirty = true;
+        if (ImGui::Checkbox("Manifold Multi-Vertex Cells", &params.useManifoldCells)) dirty = true;
         if (ImGui::Checkbox("FlexiCubes Optimal Diagonal", &params.useFlexiDiag)) dirty = true;
 
         ImGui::Separator();
