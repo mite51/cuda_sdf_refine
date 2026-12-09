@@ -110,22 +110,25 @@ __global__ void kEvalEdges(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
 
     // Material seam bisection (CudaSDF synergy: pinpoint CSG primitive boundary along edge!)
     float effectiveError = maxAbsD;
-    if (params.useMaterialSeams && hasSeam && pid0 != pid1 && edgeLen > params.minEdgeLength * 2.5f) {
-        flags |= EDGE_IS_MAT_SEAM;
+    if (params.useMaterialSeams && hasSeam && pid0 != pid1 && edgeLen > params.minEdgeLength * 2.0f) {
         float lo = 0.0f, hi = 1.0f;
-        for (int b = 0; b < 4; ++b) {
+        for (int b = 0; b < 5; ++b) {
             float mid = 0.5f * (lo + hi);
             float d; float3 col, lp; int pid;
             evalSDF(mix3(p0, p1, mid), scene, d, col, pid, lp);
             if (pid == pid0) lo = mid;
             else             hi = mid;
         }
-        seamT = clampf(0.5f * (lo + hi), 0.20f, 0.80f);
-        // Only prioritize splitting a material seam if it is still coarse
-        float seamErr = edgeLen * 0.18f;
-        if (seamErr > effectiveError) {
-            effectiveError = seamErr;
-            bestT = seamT;
+        float rawT = 0.5f * (lo + hi);
+        // Only split if the material seam lies genuinely inside the edge (not already sitting on an endpoint!)
+        if (rawT >= 0.08f && rawT <= 0.92f) {
+            flags |= EDGE_IS_MAT_SEAM;
+            seamT = clampf(rawT, 0.12f, 0.88f);
+            float seamErr = edgeLen * 0.25f;
+            if (seamErr > effectiveError) {
+                effectiveError = seamErr;
+                bestT = seamT;
+            }
         }
     }
 
@@ -142,7 +145,9 @@ __global__ void kEvalEdges(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
     }
 
     // Clamp split parameter slightly away from endpoints to protect triangle aspect ratio
-    bestT = clampf(bestT, 0.22f, 0.78f);
+    if (!(flags & EDGE_IS_MAT_SEAM)) {
+        bestT = clampf(bestT, 0.22f, 0.78f);
+    }
     float3 pStart = mix3(p0, p1, bestT);
 
     // Project target split point onto f=0 with crease-aware fallback
@@ -525,13 +530,20 @@ __global__ void kEvalFlips(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
                      + (1.0f - dot3(nOld1, evalSDFGradient(cOld1, scene, 1e-4f)));
     float newNormErr = (1.0f - dot3(nNew0, nRef0)) + (1.0f - dot3(nNew1, nRef1));
 
-    // 3. Material seam alignment bonus (align diagonal along matching primIDs)
+    // 3. Material seam alignment bonus: strongly connect adjacent VERT_MAT_SEAM vertices into straight seam edges,
+    //    and align diagonals with matching primIDs!
     float matBonus = 0.0f;
+    bool uSeamEdge = false;
     if (params.useMaterialSeams) {
         int pu0p = mesh.d_vPrimID[u0], pu1p = mesh.d_vPrimID[u1];
         int po0p = mesh.d_vPrimID[o0], po1p = mesh.d_vPrimID[o1];
-        if (pu0p != pu1p && po0p == po1p) matBonus = 0.015f;
-        else if (pu0p == pu1p && po0p != po1p) matBonus = -0.015f;
+        bool uSeamPair = (mesh.d_vFeature[u0] == VERT_MAT_SEAM && mesh.d_vFeature[u1] == VERT_MAT_SEAM);
+        bool oSeamPair = (mesh.d_vFeature[o0] == VERT_MAT_SEAM && mesh.d_vFeature[o1] == VERT_MAT_SEAM);
+        uSeamEdge = uSeamPair;
+        if (oSeamPair && !uSeamPair) matBonus = 0.085f;
+        else if (uSeamPair && !oSeamPair) matBonus = -0.085f;
+        else if (pu0p != pu1p && po0p == po1p) matBonus = 0.045f;
+        else if (pu0p == pu1p && po0p != po1p) matBonus = -0.045f;
     }
 
     // 4. Delaunay / sliver elimination bonus
@@ -540,9 +552,8 @@ __global__ void kEvalFlips(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
     float scaleLen = fmaxf(len3(pu1 - pu0), 1e-4f);
     float gain = (oldErr - newErr) + (oldNormErr - newNormErr) * scaleLen * 0.12f + matBonus * scaleLen + angleGain * scaleLen;
 
-    // Dedicated sliver-rescue rule: if current quad has a sharp sliver (< ~25 deg, cos > 0.906)
-    // and flipping strictly improves the worst angle without hurting SDF fit or crossing a sharp crease/seam, flip it!
-    bool sameMat = (mesh.d_vPrimID[u0] == mesh.d_vPrimID[u1] && mesh.d_vPrimID[o0] == mesh.d_vPrimID[o1] && mesh.d_vPrimID[u0] == mesh.d_vPrimID[o0]);
+    // Dedicated sliver-rescue rule: never flip an aligned material-seam edge back into a sawtooth
+    bool sameMat = !uSeamEdge && (mesh.d_vPrimID[u0] == mesh.d_vPrimID[u1] && mesh.d_vPrimID[o0] == mesh.d_vPrimID[o1] && mesh.d_vPrimID[u0] == mesh.d_vPrimID[o0]);
     bool isSliverRescue = (oldMaxCos > 0.906f) && (newMaxCos < oldMaxCos - 0.03f)
                        && (newErr <= fmaxf(oldErr + params.errorThreshold * 0.35f, params.errorThreshold * 0.75f))
                        && (newNormErr <= oldNormErr + 0.08f)
@@ -745,6 +756,7 @@ __global__ void kSolveOhtakeVertices(AdaptiveMeshGPU mesh, SDFSceneGPU scene, Re
     float maxL = mesh.d_vMaxEdgeLen[v];
     float minDot = mesh.d_vMinNormalDot[v];
     bool isCrease = (minDot < 0.82f);
+    bool isMatSeam = (mesh.d_vFeature[v] == VERT_MAT_SEAM);
 
     float3 avgNbr = make_float3(
         mesh.d_vRelaxSum[v * 3 + 0] / rCount,
@@ -753,15 +765,15 @@ __global__ void kSolveOhtakeVertices(AdaptiveMeshGPU mesh, SDFSceneGPU scene, Re
     );
 
     // Anchor point: on smooth sheets blend lightly toward neighbor average (tangential relaxation);
-    // on creases/corners anchor tightly to current pos so QEF slides strictly onto the sharp intersection!
+    // on creases/corners/material seams anchor tightly to current pos so relaxation never pulls vertices off seams!
     float3 nOld = mesh.d_vNormal[v];
     float3 lap = avgNbr - pOld;
     float3 tangLap = lap - nOld * dot3(lap, nOld);
-    float3 anchor = isCrease ? pOld : (pOld + tangLap * params.relaxStrength);
+    float3 anchor = (isCrease || isMatSeam) ? pOld : (pOld + tangLap * params.relaxStrength);
 
     // Build regularized 3x3 QEF: (A + alpha * I) x = b + alpha * anchor
     // Regularization alpha scales with wSum so it is scale-invariant across coarse and fine triangles!
-    float alpha = wSum * (isCrease ? 0.025f : 0.15f);
+    float alpha = wSum * (isCrease ? 0.025f : (isMatSeam ? 0.35f : 0.15f));
     float A[9];
     A[0] = mesh.d_vQefA[v * 6 + 0] + alpha;
     A[1] = mesh.d_vQefA[v * 6 + 1];
