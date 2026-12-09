@@ -64,6 +64,7 @@ set(APP_SOURCES
 )
 
 add_executable(SDFRefine ${APP_SOURCES} ${IMGUI_SOURCES})
+set_target_properties(SDFRefine PROPERTIES OUTPUT_NAME cuda_sdf_refine)
 
 target_include_directories(SDFRefine PRIVATE
     ${CMAKE_SOURCE_DIR}/src
